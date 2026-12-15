@@ -10,6 +10,8 @@ struct TaskEditor: View {
     @State private var notes = ""
     @State private var link = ""
     @State private var loaded = false
+    /// Set once saved, so a second tap while the sheet closes does nothing.
+    @State private var saved = false
     @FocusState private var titleFocused: Bool
 
     private var existing: TrayTask? {
@@ -17,11 +19,29 @@ struct TaskEditor: View {
         return nil
     }
 
-    private var manual: Bool { existing?.isManual ?? true }
+    private var isNew: Bool {
+        if case .new = editing { return true }
+        return false
+    }
+
+    /// The task being edited was deleted, say from another device.
+    private var gone: Bool { !isNew && existing == nil }
+
+    /// Whether the task was manual when the sheet opened, so a task that
+    /// goes away keeps its form.
+    @State private var wasManual = true
+
+    private var manual: Bool { existing?.isManual ?? wasManual }
 
     var body: some View {
         NavigationStack {
             Form {
+                if gone {
+                    Section {
+                        Label("This task was deleted.", systemImage: "trash")
+                            .foregroundStyle(Palette.warning)
+                    }
+                }
                 Section {
                     TextField("Title", text: $title, axis: .vertical)
                         .focused($titleFocused)
@@ -51,15 +71,16 @@ struct TaskEditor: View {
             }
             .scrollContentBackground(.hidden)
             .background(Palette.bg)
-            .navigationTitle(existing == nil ? "New Task" : (manual ? "Edit Task" : "Rename"))
+            .navigationTitle(isNew ? "New Task" : (manual ? "Edit Task" : "Rename"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(existing == nil ? "Add" : "Save") { save() }
-                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(isNew ? "Add" : "Save") { save() }
+                        .disabled(
+                            gone || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear(perform: load)
@@ -71,6 +92,7 @@ struct TaskEditor: View {
         guard !loaded else { return }
         loaded = true
         if let t = existing {
+            wasManual = t.isManual
             title = t.title
             notes = t.notes
             link = t.link ?? ""
@@ -80,14 +102,19 @@ struct TaskEditor: View {
     }
 
     private func save() {
+        guard !saved, !gone else { return }
         guard let t = existing else {
-            if model.run(.add(title: title, notes: notes, link: link)) { dismiss() }
+            if model.run(.add(title: title, notes: notes, link: link)) {
+                saved = true
+                dismiss()
+            }
             return
         }
         guard model.run(.rename(id: t.id, title: title)) else { return }
         if manual {
             model.run(.editManual(id: t.id, notes: notes, link: link))
         }
+        saved = true
         dismiss()
     }
 }
