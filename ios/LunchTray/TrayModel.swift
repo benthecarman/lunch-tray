@@ -55,6 +55,9 @@ final class TrayModel {
     private var workerSync = SyncStatus()
     private var inFlight: OpBatch?
     private var pending: [Op] = []
+    /// Ops the Worker has applied but whose result may not have come down
+    /// yet, with the id an add got. Kept on top until the next change.
+    private var confirmed: [(op: Op, id: String?)] = []
     private var noticeSeq: UInt64 = 0
 
     private var runner: Task<Void, Never>?
@@ -137,6 +140,7 @@ final class TrayModel {
             noticeSeq = 0
             inFlight = nil
             pending = []
+            confirmed = []
             sync = SyncStatus()
             saveCache()
         }
@@ -300,12 +304,24 @@ final class TrayModel {
             }
             do {
                 let results = try await client.ops(inFlight!)
-                inFlight = nil
-                for r in results {
-                    // The Worker refused: its list wins with the next changes.
+                for (op, r) in zip(inFlight!.ops, results) {
+                    if let a = r.applied, a.changed { confirmed.append((op, a.id)) }
+                    // The Worker refused: its list wins.
                     if let e = r.error { push(Notice(error: true, text: e)) }
                 }
+                inFlight = nil
+                rebuild()
                 cameOnline()
+            } catch WorkerError.status(let code, let body) where Self.refusesBatch(code) {
+                // The Worker will never take this batch; resending it would
+                // hold up every change after it.
+                inFlight = nil
+                rebuild()
+                cameOnline()
+                push(
+                    Notice(
+                        error: true,
+                        text: "The Worker refused changes (HTTP \(code)): \(body)"))
             } catch {
                 // Resent later with the same id, which the Worker recognizes.
                 wentOffline(error)
@@ -319,15 +335,19 @@ final class TrayModel {
         }
     }
 
+    /// A client error the same batch would get again. Not 401, since a new
+    /// token fixes that, nor timeouts and rate limits.
+    private static func refusesBatch(_ code: Int) -> Bool {
+        (400..<500).contains(code) && ![401, 408, 429].contains(code)
+    }
+
     private func take(_ delta: Delta) {
         let first = rev == 0
         rev = delta.rev
         workerSync = delta.sync
         base.apply(delta: delta)
-        var view = base
-        let unconfirmed = (inFlight?.ops ?? []) + pending
-        for op in unconfirmed { _ = try? view.apply(op) }
-        if view != store { store = view }
+        confirmed = []
+        rebuild()
         if offline == nil { sync = delta.sync }
         for n in delta.notices where n.seq > noticeSeq {
             noticeSeq = n.seq
@@ -335,6 +355,19 @@ final class TrayModel {
         }
         loading = false
         saveCache()
+    }
+
+    /// Show the Worker's list with the ops it has not shown back on top.
+    private func rebuild() {
+        var view = base
+        for (op, id) in confirmed {
+            // The Worker pushes an op's result before it answers, so the
+            // list may hold the task already; adding it again doubles it.
+            if case .add = op, let id, base.task(id) != nil { continue }
+            _ = try? view.apply(op)
+        }
+        for op in (inFlight?.ops ?? []) + pending { _ = try? view.apply(op) }
+        if view != store { store = view }
     }
 
     private func wentOffline(_ error: Error) {
@@ -393,9 +426,7 @@ final class TrayModel {
         sync = c.sync
         pending = c.pending
         if let ops = c.inFlight, let id = c.inFlightId { inFlight = OpBatch(id: id, ops: ops) }
-        var view = base
-        for op in (inFlight?.ops ?? []) + pending { _ = try? view.apply(op) }
-        store = view
+        rebuild()
         loading = false
     }
 
