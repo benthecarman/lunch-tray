@@ -2,6 +2,8 @@
 Type=Application
 Name=Lunch Tray
 Comment=Tray todo list for your pull requests and issues
+# Desktop shells reject Exec when the binary is not on their PATH;
+# replace this with the full path (e.g. /home/<user>/.cargo/bin/lunch-tray).
 Exec=lunch-tray
 Icon=lunch-tray
 Terminal=false

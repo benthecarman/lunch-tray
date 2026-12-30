@@ -84,12 +84,17 @@ to the Worker are up, stops cleanly on SIGTERM, and is restarted on failure.
 If it starts before the shell's tray host, it waits and registers when the
 host appears.
 
-For an entry in the app grid that opens the full window, with its icon:
+For an entry in the app grid and the dock icon:
 
 ```sh
 lunch-tray --export-icons ~/.local/share/icons/hicolor
 install -Dm644 assets/lunch-tray.desktop ~/.local/share/applications/lunch-tray.desktop
+sed -i "s|^Exec=.*|Exec=$HOME/.cargo/bin/lunch-tray|" ~/.local/share/applications/lunch-tray.desktop
 ```
+
+GNOME Shell does not include `~/.cargo/bin` in its `PATH` and ignores a
+`.desktop` file whose `Exec` binary it cannot find, so `Exec` needs the
+full path.
 
 GNOME needs the AppIndicator extension for tray icons. Ubuntu ships it enabled.
 

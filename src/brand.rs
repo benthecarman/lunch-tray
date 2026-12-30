@@ -158,6 +158,12 @@ pub fn export_icons(hicolor: &Path) -> Result<()> {
         img.save(&path)
             .with_context(|| format!("write {}", path.display()))?;
     }
+    // Drop any stale GTK icon cache so the desktop shell sees the new icons.
+    match std::fs::remove_file(hicolor.join("icon-theme.cache")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("remove stale icon-theme.cache"),
+    }
     Ok(())
 }
 
@@ -218,5 +224,21 @@ mod tests {
         assert!(svg.starts_with("<svg"));
         assert!(svg.trim_end().ends_with("</svg>"));
         assert!(svg.contains("#e9ede8") && svg.contains("#1d2320"));
+    }
+
+    #[test]
+    fn export_icons_clears_stale_cache() {
+        let dir = std::env::temp_dir().join(format!("lunch-tray-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("icon-theme.cache");
+        std::fs::write(&cache, b"stale").unwrap();
+
+        export_icons(&dir).unwrap();
+
+        assert!(!cache.exists());
+        assert!(dir.join("scalable/apps/lunch-tray.svg").exists());
+        assert!(dir.join("48x48/apps/lunch-tray.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
