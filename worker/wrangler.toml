@@ -34,3 +34,15 @@ MAX_INDIVIDUAL_CHECKS = "20"
 GITHUB_QUERIES = ""
 # owner/repo or owner/*, comma or line separated.
 GITHUB_EXCLUDE = ""
+# Activity filtering: ignore your own comments/reviews/pushes, non-activity
+# metadata edits, and the configured bots.
+MAX_ACTIVITY_CHECKS = "20"
+IGNORE_BOTS = "true"
+IGNORE_ALL_BOTS = "false"
+# Empty uses dependabot[bot], renovate[bot], github-actions[bot].
+# Ignored only when IGNORE_BOTS = "true".
+IGNORED_ACTORS = ""
+# Optional override for the GitHub login resolved via viewer { login }.
+SELF_LOGIN = ""
+# Optional commit author emails for commits not linked to your GitHub login.
+SELF_EMAILS = ""

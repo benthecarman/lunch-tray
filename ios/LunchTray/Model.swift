@@ -56,12 +56,16 @@ struct RemoteRef: Codable, Equatable, Sendable {
     var inQueries: Bool
     var queryMisses: UInt32
     var checks: Checks?
+    var headSha: String?
+    var activityAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case provider, host, owner, repo, number, kind, url, author, state, draft, checks
         case remoteUpdatedAt = "remote_updated_at"
         case inQueries = "in_queries"
         case queryMisses = "query_misses"
+        case headSha = "head_sha"
+        case activityAt = "activity_at"
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +84,8 @@ struct RemoteRef: Codable, Equatable, Sendable {
         inQueries = try c.decodeIfPresent(Bool.self, forKey: .inQueries) ?? true
         queryMisses = try c.decodeIfPresent(UInt32.self, forKey: .queryMisses) ?? 0
         checks = try c.decodeIfPresent(Checks.self, forKey: .checks)
+        headSha = try c.decodeIfPresent(String.self, forKey: .headSha)
+        activityAt = try c.decodeIfPresent(Date.self, forKey: .activityAt)
     }
 
     var label: String { "\(owner)/\(repo) #\(number)" }
@@ -122,6 +128,7 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
     var state: TaskState
     var pinned: Bool
     var unseen: Bool
+    var seenAt: Date?
     var createdAt: Date
     var updatedAt: Date
     var origin: Origin
@@ -129,6 +136,7 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, title, notes, link, project, state, pinned, unseen, origin
         case remoteTitle = "remote_title"
+        case seenAt = "seen_at"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -136,7 +144,7 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
     init(
         id: String, title: String, remoteTitle: String? = nil, notes: String = "",
         link: String? = nil, project: String, state: TaskState, pinned: Bool = false,
-        unseen: Bool = false, createdAt: Date, updatedAt: Date, origin: Origin
+        unseen: Bool = false, seenAt: Date? = nil, createdAt: Date, updatedAt: Date, origin: Origin
     ) {
         self.id = id
         self.title = title
@@ -147,6 +155,7 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
         self.state = state
         self.pinned = pinned
         self.unseen = unseen
+        self.seenAt = seenAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.origin = origin
@@ -163,6 +172,7 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
         state = try c.decode(TaskState.self, forKey: .state)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         unseen = try c.decodeIfPresent(Bool.self, forKey: .unseen) ?? false
+        seenAt = try c.decodeIfPresent(Date.self, forKey: .seenAt)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
         origin = try c.decode(Origin.self, forKey: .origin)
@@ -194,9 +204,9 @@ struct TrayTask: Codable, Equatable, Identifiable, Sendable {
         return URL(string: s)
     }
 
-    /// When the task last moved: the remote item's update time, or the
-    /// task's own for manual ones.
-    var lastActivity: Date { remote?.remoteUpdatedAt ?? updatedAt }
+    /// When the task last had qualifying activity: `activityAt` (falling back
+    /// to `remoteUpdatedAt`), or the task's own update time for manual ones.
+    var lastActivity: Date { remote?.activityAt ?? remote?.remoteUpdatedAt ?? updatedAt }
 
     var rung: Rung {
         switch state {

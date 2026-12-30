@@ -39,7 +39,9 @@ npx wrangler@latest secret put GITHUB_TOKEN
 ```
 
 The settings are under `[vars]` in `wrangler.toml`: poll interval, where
-closed items go, CI checks, searches, and excluded repositories. Then:
+closed items go, CI checks, searches, excluded repositories, and activity
+filters (`MAX_ACTIVITY_CHECKS`, `IGNORE_BOTS`, `IGNORE_ALL_BOTS`,
+`IGNORED_ACTORS`, `SELF_LOGIN`, `SELF_EMAILS`). Then:
 
 ```sh
 npx wrangler@latest deploy
@@ -103,7 +105,7 @@ claude mcp add --transport http lunch-tray https://lunch-tray.<your-subdomain>.w
 | 100,000 requests a day | One alarm every 2 minutes (720), one per socket the app opens, its own changes, and MCP calls. Polling, only without a socket, adds 2,880 to 8,640 |
 | 100,000 rows written a day | Only tasks that changed, plus a few rows per pass for the sync status and the revision |
 | 5,000,000 rows read a day | A few per pushed change; the whole list (one row per task) only for each sync pass, op, and MCP call |
-| 50 subrequests per run | 3 searches, about one CI request per 15 open pull requests, and at most `MAX_INDIVIDUAL_CHECKS` (20) single fetches |
+| 50 subrequests per run | 3 searches, about one CI request per 15 open pull requests, at most `MAX_INDIVIDUAL_CHECKS` (20) single fetches, and at most 4 batched activity detail calls (`MAX_ACTIVITY_CHECKS = 20`, 10 per batch, up to 4 on split) |
 | 10 ms CPU per run | See below |
 
 The CPU limit is the one to watch. Each pass parses GitHub's answers and

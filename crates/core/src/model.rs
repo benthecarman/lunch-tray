@@ -150,6 +150,14 @@ pub struct RemoteRef {
     /// CI and merge state, kept across syncs and refreshed only when due.
     #[serde(default)]
     pub checks: Option<Checks>,
+    /// Head commit SHA of a pull request as last observed, for detecting pushes.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Timestamp of the last qualifying activity or state change, used for
+    /// section sorting and display so ignored `updatedAt` bumps do not jump a
+    /// task to the top of its section.
+    #[serde(default)]
+    pub activity_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
@@ -203,6 +211,11 @@ pub struct Task {
     pub pinned: bool,
     #[serde(default)]
     pub unseen: bool,
+    /// When the user last acknowledged this task (settled, archived, or marked
+    /// seen). Acts as a floor for activity evaluation alongside
+    /// `remote_updated_at`, without being overwritten by sync updates.
+    #[serde(default)]
+    pub seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub origin: Origin,
@@ -323,6 +336,13 @@ pub struct Sections {
 pub struct RemoteItem {
     pub r: RemoteRef,
     pub title: String,
+    /// Qualifying activity (comment, review, or commit from another
+    /// non-ignored actor) found since the last poll, if any.
+    pub activity: Option<String>,
+    /// True when the activity check could not finish (for example due to a
+    /// transient error or low quota), so `remote_updated_at` and `head_sha`
+    /// stay at their previous values and the next poll tries again.
+    pub activity_deferred: bool,
 }
 
 /// What changed during a remote sync, for notices.
@@ -354,6 +374,7 @@ pub enum SyncEvent {
     Woken {
         id: String,
         label: String,
+        summary: String,
     },
 }
 
@@ -557,22 +578,29 @@ impl Store {
         !same
     }
 
-    /// When the task last moved: the remote item's update time, or the
-    /// task's own for manual ones.
+    /// When the task last had qualifying activity: `activity_at` (falling back
+    /// to `remote_updated_at` for older records), or the task's own update
+    /// time for manual ones.
     pub fn last_activity(t: &Task) -> DateTime<Utc> {
         match &t.origin {
-            Origin::Remote(r) => r.remote_updated_at,
+            Origin::Remote(r) => r.activity_at.unwrap_or(r.remote_updated_at),
             Origin::Manual => t.updated_at,
         }
     }
 
-    /// Unarchived, unpinned tasks with no activity since `cutoff`.
+    /// Unarchived, unpinned tasks whose remote item (or manual task) has not
+    /// moved since `cutoff`. Uses `remote_updated_at` so active work with
+    /// recent self-pushes is not archived.
     pub fn stale_ids(&self, cutoff: DateTime<Utc>) -> Vec<String> {
         self.data
             .tasks
             .iter()
             .filter(|t| {
-                t.state != TaskState::Archived && !t.pinned && Self::last_activity(t) < cutoff
+                let touched = match &t.origin {
+                    Origin::Remote(r) => r.remote_updated_at,
+                    Origin::Manual => t.updated_at,
+                };
+                t.state != TaskState::Archived && !t.pinned && touched < cutoff
             })
             .map(|t| t.id.clone())
             .collect()
@@ -624,6 +652,7 @@ impl Store {
             state: TaskState::Active,
             pinned: false,
             unseen: false,
+            seen_at: None,
             created_at: now,
             updated_at: now,
             origin: Origin::Manual,
@@ -671,11 +700,15 @@ impl Store {
 
     /// Clear the new-activity marker everywhere. Returns how many changed.
     pub fn mark_all_seen(&mut self) -> usize {
+        let seen = whole_second(Utc::now());
         self.data
             .tasks
             .iter_mut()
             .filter(|t| t.unseen)
-            .map(|t| t.unseen = false)
+            .map(|t| {
+                t.unseen = false;
+                t.seen_at = Some(seen);
+            })
             .count()
     }
 
@@ -683,6 +716,7 @@ impl Store {
         match self.get_mut(id) {
             Some(t) if t.unseen => {
                 t.unseen = false;
+                t.seen_at = Some(whole_second(Utc::now()));
                 true
             }
             _ => false,
@@ -712,10 +746,12 @@ impl Store {
         if t.state != TaskState::Active {
             return Ok(false);
         }
+        let now = Utc::now();
         t.state = t.settle_state();
         t.pinned = false;
         t.unseen = false;
-        t.updated_at = Utc::now();
+        t.seen_at = Some(whole_second(now));
+        t.updated_at = now;
         Ok(true)
     }
 
@@ -743,8 +779,10 @@ impl Store {
         if t.state == TaskState::Archived {
             return Ok(false);
         }
+        let now = Utc::now();
         t.state = TaskState::Archived;
-        t.updated_at = Utc::now();
+        t.seen_at = Some(whole_second(now));
+        t.updated_at = now;
         Ok(true)
     }
 
@@ -768,31 +806,47 @@ impl Store {
     /// * open -> closed or merged: an Active task settles, or archives when
     ///   `on_close` says so on its own
     /// * closed -> open: a Settled or Archived task reopens at the top of Active
-    /// * open with newer activity: a Settled or Archived task wakes into Active
+    /// * open with qualifying activity: a Settled or Archived task wakes into
+    ///   Active, and an already-read Active task gets the unread pip
     ///
     /// Archived tasks wake like settled ones, so archiving a stale open item
     /// puts it away only until something happens on it.
     pub fn apply_remote(&mut self, on_close: OnClose, items: &[RemoteItem]) -> Vec<SyncEvent> {
+        self.apply_remote_checked(on_close, items).1
+    }
+
+    /// Like `apply_remote`, and also reports whether any task changed (so the
+    /// caller can skip persisting on completely quiet sync passes).
+    pub fn apply_remote_checked(
+        &mut self,
+        on_close: OnClose,
+        items: &[RemoteItem],
+    ) -> (bool, Vec<SyncEvent>) {
+        let mut any_changed = false;
         let mut events = Vec::new();
         let now = Utc::now();
         for item in items {
             let key = item.r.key();
             let Some(t) = self.get_mut(&key) else {
                 if item.r.state == RemoteState::Open {
+                    let mut r = item.r.clone();
+                    r.activity_at = Some(r.remote_updated_at);
                     self.data.tasks.push(Task {
                         id: key.clone(),
                         title: item.title.clone(),
                         remote_title: Some(item.title.clone()),
                         notes: String::new(),
                         link: None,
-                        project: item.r.project(),
+                        project: r.project(),
                         state: TaskState::Active,
                         pinned: false,
                         unseen: true,
+                        seen_at: None,
                         created_at: now,
                         updated_at: now,
-                        origin: Origin::Remote(item.r.clone()),
+                        origin: Origin::Remote(r),
                     });
+                    any_changed = true;
                     events.push(SyncEvent::New {
                         id: key,
                         label: item.r.label(),
@@ -814,6 +868,22 @@ impl Store {
             // Sync results carry no check state; keep what we have.
             let mut fresh = item.r.clone();
             fresh.checks = old.checks.clone();
+            // Never let the poll watermark move backwards.
+            fresh.remote_updated_at = fresh.remote_updated_at.max(old.remote_updated_at);
+            // Keep the previous qualifying activity timestamp until a real
+            // state change or qualifying activity occurs below.
+            fresh.activity_at = old.activity_at.or(Some(old.remote_updated_at));
+            if fresh.head_sha.is_none() {
+                // If an out-of-query REST fetch saw updatedAt move without a
+                // head SHA, drop the stale head SHA instead of keeping it.
+                if fresh.remote_updated_at <= old.remote_updated_at {
+                    fresh.head_sha = old.head_sha.clone();
+                }
+            }
+            if item.activity_deferred {
+                fresh.remote_updated_at = old.remote_updated_at;
+                fresh.head_sha = old.head_sha.clone();
+            }
             if fresh.state == RemoteState::Open && old.in_queries && !fresh.in_queries {
                 let misses = old.query_misses + 1;
                 if misses < QUERY_MISSES_TO_LEAVE {
@@ -822,14 +892,12 @@ impl Store {
                 }
             }
             let in_queries = fresh.in_queries;
-            if old != fresh {
-                t.origin = Origin::Remote(fresh);
-                changed = true;
-            }
             let was_open = old.state == RemoteState::Open;
             let is_open = item.r.state == RemoteState::Open;
             let label = item.r.label();
+            let mut bumped_activity = false;
             if !was_open && is_open {
+                bumped_activity = true;
                 match t.state {
                     TaskState::Settled | TaskState::Archived => {
                         t.state = TaskState::Active;
@@ -846,6 +914,7 @@ impl Store {
                     }
                 }
             } else if was_open && !is_open {
+                bumped_activity = true;
                 let target = match on_close {
                     OnClose::Settle => t.settle_state(),
                     OnClose::Archive => TaskState::Archived,
@@ -876,35 +945,68 @@ impl Store {
                 changed = true;
                 events.push(SyncEvent::Released { id: key, label });
             } else if is_open && !old.in_queries && in_queries && t.state != TaskState::Active {
+                bumped_activity = true;
                 t.state = TaskState::Active;
                 t.unseen = true;
                 changed = true;
-                stale_checks(t);
+                stale_remote_checks(&mut fresh);
                 events.push(SyncEvent::Requested { id: key, label });
-            } else if is_open
-                && item.r.remote_updated_at > old.remote_updated_at
-                && t.state != TaskState::Active
-            {
-                t.state = TaskState::Active;
-                t.unseen = true;
+            } else if is_open && let Some(summary) = item.activity.clone() {
+                bumped_activity = true;
+                if t.state != TaskState::Active {
+                    t.state = TaskState::Active;
+                    t.unseen = true;
+                    changed = true;
+                    stale_remote_checks(&mut fresh);
+                    events.push(SyncEvent::Woken {
+                        id: key,
+                        label,
+                        summary,
+                    });
+                } else if !t.unseen {
+                    t.unseen = true;
+                    changed = true;
+                    stale_remote_checks(&mut fresh);
+                    events.push(SyncEvent::Woken {
+                        id: key,
+                        label,
+                        summary,
+                    });
+                }
+            }
+            if bumped_activity {
+                fresh.activity_at = Some(fresh.remote_updated_at);
+            }
+            if old != fresh {
+                t.origin = Origin::Remote(fresh);
                 changed = true;
-                events.push(SyncEvent::Woken { id: key, label });
             }
             if changed {
                 t.updated_at = now;
+                any_changed = true;
             }
         }
-        events
+        (any_changed, events)
+    }
+}
+
+/// Truncate to whole seconds to match GitHub's second-resolution timestamps.
+fn whole_second(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp(t.timestamp(), 0).unwrap_or(t)
+}
+
+/// Make a remote item's check result due on the next sync.
+fn stale_remote_checks(r: &mut RemoteRef) {
+    if let Some(c) = &mut r.checks {
+        c.checked_at = DateTime::<Utc>::MIN_UTC;
     }
 }
 
 /// Make a task's check result due on the next sync, for when it comes back
 /// to Active without its remote item having moved.
 fn stale_checks(t: &mut Task) {
-    if let Origin::Remote(r) = &mut t.origin
-        && let Some(c) = &mut r.checks
-    {
-        c.checked_at = DateTime::<Utc>::MIN_UTC;
+    if let Origin::Remote(r) = &mut t.origin {
+        stale_remote_checks(r);
     }
 }
 
@@ -961,9 +1063,18 @@ mod tests {
                 in_queries: true,
                 query_misses: 0,
                 checks: None,
+                head_sha: None,
+                activity_at: None,
             },
             title: format!("PR {number}"),
+            activity: None,
+            activity_deferred: false,
         }
+    }
+
+    fn with_activity(mut item: RemoteItem, summary: &str) -> RemoteItem {
+        item.activity = Some(summary.into());
+        item
     }
 
     fn remote_issue(number: u64, state: RemoteState, updated: DateTime<Utc>) -> RemoteItem {
@@ -1003,13 +1114,12 @@ mod tests {
         assert_eq!(t.rung(), Rung::Archived);
         assert!(!t.pinned);
         assert!(!t.unseen);
-        // Still wakes on new activity like any archived open item.
+        // Still wakes on qualifying activity like any archived open item.
         let ev = s.apply_remote(
             OnClose::Settle,
-            &[remote_issue(
-                1,
-                RemoteState::Open,
-                t0() + Duration::minutes(1),
+            &[with_activity(
+                remote_issue(1, RemoteState::Open, t0() + Duration::minutes(1)),
+                "Comment from @alice",
             )],
         );
         assert!(matches!(ev.as_slice(), [SyncEvent::Woken { .. }]));
@@ -1140,7 +1250,8 @@ mod tests {
             order(&s),
             vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]
         );
-        // Settling and reopening does not move a task; remote activity does.
+        // Settling and reopening does not move a task; qualifying activity does,
+        // while an ignored updated_at bump leaves section order alone.
         s.settle(&ids[1]).unwrap();
         s.reopen(&ids[1]).unwrap();
         assert_eq!(
@@ -1150,6 +1261,17 @@ mod tests {
         s.apply_remote(
             OnClose::Settle,
             &[remote(1, RemoteState::Open, t0() + Duration::hours(4))],
+        );
+        assert_eq!(
+            order(&s),
+            vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]
+        );
+        s.apply_remote(
+            OnClose::Settle,
+            &[with_activity(
+                remote(1, RemoteState::Open, t0() + Duration::hours(5)),
+                "Comment from @alice",
+            )],
         );
         assert_eq!(
             order(&s),
@@ -1191,7 +1313,10 @@ mod tests {
         // Still cannot delete while open.
         assert!(s.delete(&id).is_err());
         // Someone pushes: it comes back to the top of Active.
-        let mut pushed = remote(1, RemoteState::Open, t0() + Duration::minutes(1));
+        let mut pushed = with_activity(
+            remote(1, RemoteState::Open, t0() + Duration::minutes(1)),
+            "New commit by @alice",
+        );
         pushed.r.in_queries = false;
         let ev = s.apply_remote(OnClose::Settle, &[pushed]);
         assert!(matches!(ev.as_slice(), [SyncEvent::Woken { .. }]));
@@ -1234,19 +1359,55 @@ mod tests {
         s.apply_remote(OnClose::Settle, &[remote(1, RemoteState::Open, t0())]);
         let id = s.tasks()[0].id.clone();
         s.settle(&id).unwrap();
+        // A bare updated_at bump (such as your own comment or push, a bot, or
+        // a label edit) without qualifying activity stays quiet.
         let ev = s.apply_remote(
             OnClose::Settle,
-            &[remote(1, RemoteState::Open, t0() + Duration::minutes(1))],
+            &[remote(1, RemoteState::Open, t0() + Duration::seconds(30))],
+        );
+        assert!(ev.is_empty());
+        assert_eq!(s.get(&id).unwrap().rung(), Rung::Settled);
+        assert!(!s.get(&id).unwrap().unseen);
+
+        // Qualifying activity wakes it into Active with the unread pip.
+        let ev = s.apply_remote(
+            OnClose::Settle,
+            &[with_activity(
+                remote(1, RemoteState::Open, t0() + Duration::minutes(1)),
+                "Comment from @alice",
+            )],
         );
         assert!(matches!(ev.as_slice(), [SyncEvent::Woken { .. }]));
         let t = s.get(&id).unwrap();
         assert_eq!(t.rung(), Rung::Active);
+        assert!(t.unseen);
 
-        // Same timestamp: no wake.
+        // On an Active task that was marked read, qualifying activity lights
+        // the unread pip again; non-qualifying bumps do not.
+        s.mark_seen(&id);
+        assert!(
+            s.apply_remote(
+                OnClose::Settle,
+                &[remote(1, RemoteState::Open, t0() + Duration::seconds(70))],
+            )
+            .is_empty()
+        );
+        assert!(!s.get(&id).unwrap().unseen);
+        let ev = s.apply_remote(
+            OnClose::Settle,
+            &[with_activity(
+                remote(1, RemoteState::Open, t0() + Duration::seconds(80)),
+                "Changes requested by @bob",
+            )],
+        );
+        assert!(matches!(ev.as_slice(), [SyncEvent::Woken { .. }]));
+        assert!(s.get(&id).unwrap().unseen);
+
+        // Same timestamp without activity: no wake.
         s.settle(&id).unwrap();
         let ev = s.apply_remote(
             OnClose::Settle,
-            &[remote(1, RemoteState::Open, t0() + Duration::minutes(1))],
+            &[remote(1, RemoteState::Open, t0() + Duration::seconds(80))],
         );
         assert!(ev.is_empty());
         assert_eq!(s.get(&id).unwrap().rung(), Rung::Settled);
@@ -1397,7 +1558,13 @@ mod tests {
                 .is_empty()
         );
         // The author pushes: it wakes, and stays awake on the next poll.
-        let ev = s.apply_remote(OnClose::Settle, &[dropped(1, t0() + Duration::minutes(1))]);
+        let ev = s.apply_remote(
+            OnClose::Settle,
+            &[with_activity(
+                dropped(1, t0() + Duration::minutes(1)),
+                "New commit by @alice",
+            )],
+        );
         assert!(matches!(ev.as_slice(), [SyncEvent::Woken { .. }]));
         assert!(
             s.apply_remote(OnClose::Settle, &[dropped(1, t0() + Duration::minutes(1))])
@@ -1411,14 +1578,19 @@ mod tests {
         let mut s = Store::in_memory();
         s.apply_remote(OnClose::Settle, &[remote(1, RemoteState::Open, t0())]);
         let id = s.tasks()[0].id.clone();
+        s.set_checks(&id, checks(0, MergeState::Clean, t0()));
         leave_queries(&mut s, 1, t0());
         assert_eq!(s.get(&id).unwrap().rung(), Rung::Settled);
-        // Review requested again.
+        // Review requested again: wakes and marks checks stale for refresh.
         let ev = s.apply_remote(OnClose::Settle, &[remote(1, RemoteState::Open, t0())]);
         assert!(matches!(ev.as_slice(), [SyncEvent::Requested { .. }]));
         let t = s.get(&id).unwrap();
         assert_eq!(t.rung(), Rung::Active);
         assert!(t.unseen);
+        assert_eq!(
+            t.remote().unwrap().checks.as_ref().unwrap().checked_at,
+            DateTime::<Utc>::MIN_UTC
+        );
     }
 
     #[test]
@@ -1453,13 +1625,23 @@ mod tests {
         let fresh_manual = s.add_manual("today", "", None);
         let stale = s.stale_ids(cutoff);
         assert_eq!(stale, vec![ids[0].clone()]);
-        assert_eq!(s.archive_many(&stale), 1);
-        assert_eq!(s.get(&ids[0]).unwrap().rung(), Rung::Archived);
+        // An ignored self-push still bumps remote_updated_at, keeping an old
+        // PR out of the 1-year archive list even when activity_at stays old.
+        s.apply_remote(
+            OnClose::Settle,
+            &[remote(1, RemoteState::Open, now - Duration::days(1))],
+        );
+        assert!(s.stale_ids(cutoff).is_empty());
+        let mut s2 = Store::in_memory();
+        s2.apply_remote(OnClose::Settle, &[remote(1, RemoteState::Open, old)]);
+        let stale2 = s2.stale_ids(cutoff);
+        assert_eq!(s2.archive_many(&stale2), 1);
+        assert_eq!(s2.get(&stale2[0]).unwrap().rung(), Rung::Archived);
         assert_eq!(s.get(&ids[1]).unwrap().rung(), Rung::Active);
         assert!(s.get(&ids[2]).unwrap().pinned);
         assert_eq!(s.get(&fresh_manual).unwrap().rung(), Rung::Active);
         // Archiving the same set again changes nothing.
-        assert_eq!(s.archive_many(&stale), 0);
+        assert_eq!(s2.archive_many(&stale2), 0);
     }
 
     #[test]

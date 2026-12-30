@@ -111,7 +111,7 @@ struct TaskRow: View {
                 case (.open, false): "updated"
                 }
             let who = r.author.isEmpty ? "" : " by \(r.author)"
-            return "\(r.label)\(who), \(what) \(ago(r.remoteUpdatedAt, now: now))"
+            return "\(r.label)\(who), \(what) \(ago(item.lastActivity, now: now))"
         case .manual:
             if let first = item.notes.split(separator: "\n").first, !item.notes.isEmpty {
                 return String(first)

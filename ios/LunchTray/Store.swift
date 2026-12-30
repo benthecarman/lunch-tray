@@ -185,10 +185,14 @@ struct Store: Codable, Equatable, Sendable {
 
     var unseenCount: Int { tasks.filter { $0.unseen && $0.state == .active }.count }
 
-    /// Unarchived, unpinned tasks with no activity since `cutoff`.
+    /// Unarchived, unpinned tasks whose remote item (or manual task) has not
+    /// moved since `cutoff`. Uses `remoteUpdatedAt` so active work with recent
+    /// self-pushes is not archived.
     func staleIds(before cutoff: Date) -> [String] {
-        tasks.filter { $0.state != .archived && !$0.pinned && $0.lastActivity < cutoff }
-            .map(\.id)
+        tasks.filter {
+            let touched = $0.remote?.remoteUpdatedAt ?? $0.updatedAt
+            return $0.state != .archived && !$0.pinned && touched < cutoff
+        }.map(\.id)
     }
 
     // MARK: Transitions
@@ -240,6 +244,7 @@ struct Store: Codable, Equatable, Sendable {
             tasks[i].state = tasks[i].settleState
             tasks[i].pinned = false
             tasks[i].unseen = false
+            tasks[i].seenAt = Self.wholeSecond(now)
             tasks[i].updatedAt = now
             return true
         case let .reopen(id):
@@ -256,6 +261,7 @@ struct Store: Codable, Equatable, Sendable {
         case let .archive(id):
             guard let i = index(id), tasks[i].state != .archived else { return false }
             tasks[i].state = .archived
+            tasks[i].seenAt = Self.wholeSecond(now)
             tasks[i].updatedAt = now
             return true
         case let .archiveMany(ids):
@@ -275,15 +281,22 @@ struct Store: Codable, Equatable, Sendable {
         case let .markSeen(id):
             guard let i = index(id), tasks[i].unseen else { return false }
             tasks[i].unseen = false
+            tasks[i].seenAt = Self.wholeSecond(now)
             return true
         case .markAllSeen:
             var any = false
+            let seen = Self.wholeSecond(now)
             for i in tasks.indices where tasks[i].unseen {
                 tasks[i].unseen = false
+                tasks[i].seenAt = seen
                 any = true
             }
             return any
         }
+    }
+
+    private static func wholeSecond(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
     }
 
     private static func cleanLink(_ link: String?) -> String? {

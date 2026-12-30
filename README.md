@@ -208,7 +208,13 @@ Sync applies these rules to tracked items:
   a review: an Active task settles. Pinned tasks stay.
 - back in your queries, for example a review requested again: a Settled or
   Archived task wakes into Active
-- open with newer activity: a Settled or Archived task wakes into Active
+- open with qualifying activity from someone else (a review, comment,
+  review thread reply, or commit pushed by another non-ignored actor): a
+  Settled or Archived task wakes into Active, and an already-read Active
+  task gets the unread pip. Your own comments, reviews, and pushes,
+  ignored bots (`dependabot[bot]`, `renovate[bot]`, `github-actions[bot]`),
+  and metadata edits (labels, titles, CI updates) do not wake tasks or
+  light the pip.
 
 ## Keys
 

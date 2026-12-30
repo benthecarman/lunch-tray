@@ -16,7 +16,7 @@ private let pushJSON = """
        "origin":{"type":"remote","provider":"github","host":"github.com","owner":"o","repo":"r",
         "number":5,"kind":"pullrequest","url":"https://github.com/o/r/pull/5","author":"me",
         "state":"open","draft":false,"remote_updated_at":"2026-09-21T23:02:25Z",
-        "in_queries":true,"query_misses":0,
+        "in_queries":true,"query_misses":0,"head_sha":"abc","activity_at":"2026-09-21T22:00:00Z",
         "checks":{"passed":3,"failed":0,"pending":1,"total":4,"merge":"conflicting",
          "head_sha":"abc","checked_at":"-262143-01-01T00:00:00Z"}}},
       {"id":"manual:2","title":"Write","project":"Local","state":"settled",
@@ -35,6 +35,9 @@ private let pushJSON = """
     #expect(d.tasks.count == 2)
     let r = try #require(d.tasks[0].remote)
     #expect(r.kind == .pullRequest)
+    #expect(r.headSha == "abc")
+    #expect(r.activityAt != nil)
+    #expect(d.tasks[0].lastActivity == r.activityAt)
     #expect(r.checks?.merge == .conflicting)
     #expect(r.checks?.checkedAt == .distantPast)
     #expect(d.tasks[0].createdAt.timeIntervalSince1970.rounded() == 1_790_026_497)
@@ -105,6 +108,7 @@ private let pushJSON = """
     #expect(try s.apply(.settle(id: id)))
     #expect(s.task(id)?.state == .archived)
     #expect(s.task(id)?.pinned == false)
+    #expect(s.task(id)?.seenAt != nil)
     #expect(try !s.apply(.settle(id: id)))
     #expect(throws: OpError.self) { try s.apply(.setPinned(id: id, pinned: true)) }
     #expect(throws: OpError.self) { try s.apply(.add(title: " ", notes: "", link: nil)) }

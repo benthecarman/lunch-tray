@@ -1359,7 +1359,7 @@ fn subtitle(t: &Task, compact: bool) -> String {
                 (RemoteState::Open, true) => "draft, updated",
                 (RemoteState::Open, false) => "updated",
             };
-            let when = ago(r.remote_updated_at);
+            let when = ago(crate::model::Store::last_activity(t));
             if compact {
                 return format!("{} #{}, {what} {when}", r.repo, r.number);
             }

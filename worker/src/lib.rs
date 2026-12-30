@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use lunch_tray_core::activity::{ActivityFilter, DEFAULT_IGNORED_ACTORS};
 use lunch_tray_core::api::{self, Hello, OpBatch, OpResult, RemoteNotice};
 use lunch_tray_core::http::{Request as HttpRequest, Response as HttpResponse, Transport};
 use lunch_tray_core::mcp::{self, Backend, Incoming};
@@ -775,6 +776,8 @@ impl Core {
             on_close: cfg.on_close,
             checks: cfg.checks,
             max_individual_checks: cfg.max_individual_checks,
+            max_activity_checks: cfg.max_activity_checks,
+            activity: cfg.activity.clone(),
         };
         // The object starts fresh for most passes, so take the turn for
         // individual checks from the clock rather than a counter.
@@ -791,7 +794,7 @@ impl Core {
                 f.restore_limits(l.clone());
             }
         }
-        let failures = sync_once(&forges, self, opts, round).await;
+        let failures = sync_once(&forges, self, &opts, round).await;
         let limits: HashMap<String, Limits> =
             forges.iter().map(|f| (f.host(), f.limits())).collect();
         if limits != saved {
@@ -927,9 +930,11 @@ struct WorkerConfig {
     on_close: OnClose,
     checks: bool,
     max_individual_checks: usize,
+    max_activity_checks: usize,
     github_api_url: String,
     github_queries: Vec<String>,
     github_exclude: Vec<String>,
+    activity: ActivityFilter,
 }
 
 impl WorkerConfig {
@@ -937,8 +942,8 @@ impl WorkerConfig {
         let var = |name: &str| {
             env.var(name)
                 .ok()
-                .map(|v| v.to_string())
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.to_string().trim().to_string())
+                .filter(|v| !v.is_empty())
         };
         let lines = |v: String| -> Vec<String> {
             v.split(['\n', ','])
@@ -947,17 +952,36 @@ impl WorkerConfig {
                 .map(str::to_string)
                 .collect()
         };
+        let ignored_actors = var("IGNORED_ACTORS")
+            .map(lines)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                DEFAULT_IGNORED_ACTORS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            });
+        let activity = ActivityFilter {
+            self_login: var("SELF_LOGIN"),
+            self_emails: var("SELF_EMAILS").map(lines).unwrap_or_default(),
+            ignore_bots: var("IGNORE_BOTS").is_none_or(|v| !v.eq_ignore_ascii_case("false")),
+            ignore_all_bots: var("IGNORE_ALL_BOTS").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            ignored_actors,
+        };
         WorkerConfig {
             poll_interval_secs: var("POLL_INTERVAL_SECS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(120u64)
                 .max(30),
             on_close: match var("ON_CLOSE").as_deref() {
-                Some("archive") => OnClose::Archive,
+                Some(v) if v.eq_ignore_ascii_case("archive") => OnClose::Archive,
                 _ => OnClose::Settle,
             },
-            checks: var("CHECKS").is_none_or(|v| v != "false"),
+            checks: var("CHECKS").is_none_or(|v| !v.eq_ignore_ascii_case("false")),
             max_individual_checks: var("MAX_INDIVIDUAL_CHECKS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20),
+            max_activity_checks: var("MAX_ACTIVITY_CHECKS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(20),
             github_api_url: var("GITHUB_API_URL")
@@ -974,6 +998,7 @@ impl WorkerConfig {
                 })
                 .unwrap_or_else(default_github_queries),
             github_exclude: var("GITHUB_EXCLUDE").map(lines).unwrap_or_default(),
+            activity,
         }
     }
 }
